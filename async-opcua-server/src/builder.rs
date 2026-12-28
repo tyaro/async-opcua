@@ -5,7 +5,7 @@ use tracing::warn;
 
 use crate::{constants, node_manager::TypeTreeForUser};
 use opcua_core::config::Config;
-use opcua_crypto::SecurityPolicy;
+use opcua_crypto::{RejectedCertificateHandler, SecurityPolicy};
 use opcua_types::{BuildInfo, MessageSecurityMode, TypeLoader, TypeLoaderCollection};
 
 use super::{
@@ -24,6 +24,7 @@ pub struct ServerBuilder {
     pub(crate) type_loaders: TypeLoaderCollection,
     pub(crate) token: CancellationToken,
     pub(crate) build_info: BuildInfo,
+    pub(crate) rejected_certificate_handler: Option<RejectedCertificateHandler>,
 }
 
 impl Default for ServerBuilder {
@@ -36,6 +37,7 @@ impl Default for ServerBuilder {
             type_tree_getter: None,
             build_info: BuildInfo::default(),
             type_loaders: TypeLoaderCollection::new(),
+            rejected_certificate_handler: None,
         };
         #[cfg(feature = "generated-address-space")]
         {
@@ -334,6 +336,28 @@ impl ServerBuilder {
     /// or samples, as it is potentially unsafe.
     pub fn trust_client_certs(mut self, trust_client_certs: bool) -> Self {
         self.config.certificate_validation.trust_client_certs = trust_client_certs;
+        self
+    }
+
+    /// Call `handler` for an unknown and untrusted client certificate, instead of writing it
+    /// to the rejected folder. This lets the application limit the number, size and rate of
+    /// what it stores. The session is still refused with `BadCertificateUntrusted`.
+    ///
+    /// The handler is not called for trusted certificates, for certificates already in the
+    /// rejected folder, or when client certificates are trusted automatically.
+    ///
+    /// The certificate comes from a client that has not been authenticated. The handler runs
+    /// synchronously while handling CreateSession with a read lock on the certificate store
+    /// held, so it must return quickly and must not access the store. It may be called
+    /// concurrently from several connections.
+    ///
+    /// If the handler does not store the certificate, no record of it is left for an
+    /// administrator to see, and the certificate stays unknown: it is refused again next time.
+    pub fn with_rejected_certificate_handler(
+        mut self,
+        handler: RejectedCertificateHandler,
+    ) -> Self {
+        self.rejected_certificate_handler = Some(handler);
         self
     }
 
