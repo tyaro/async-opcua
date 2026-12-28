@@ -6,7 +6,7 @@
 
 #### Added
 
- - Add `ServerBuilder::with_rejected_certificate_handler()` and `CertificateStore::set_rejected_certificate_handler()`, which receive unknown client certificates instead of writing them to the rejected folder, so the application can limit what it stores.
+ - Add `ServerBuilder::with_rejected_certificate_handler()` and `CertificateStore::set_rejected_certificate_handler()`, which receive unknown client certificates instead of writing them to the rejected folder, so the application can limit what it stores. `CertificateStore::has_rejected_certificate_handler()` tells whether one is set. With a handler, the messages about unknown and already rejected certificates are logged at debug level instead of warn, and the server does not log these refusals as errors; reporting them is up to the handler, which is not called for already rejected certificates.
 
 ## [0.19.0] - 2026-07-18
 

@@ -11,7 +11,7 @@ use opcua_core::{comms::secure_channel::SecureChannel, trace_read_lock, trace_wr
 use opcua_crypto::{random, CertificateStore, SecurityPolicy};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::{identity_token::IdentityToken, info::ServerInfo};
 use opcua_types::{
@@ -100,12 +100,26 @@ impl SessionManager {
         let client_certificate = if security_policy != SecurityPolicy::None {
             let cert = opcua_crypto::X509::from_byte_string(&request.client_certificate)?;
             let store = trace_read_lock!(certificate_store);
-            store.validate_or_reject_application_instance_cert(
-                &cert,
-                security_policy,
-                None,
-                None,
-            )?;
+            store
+                .validate_or_reject_application_instance_cert(&cert, security_policy, None, None)
+                .map_err(|err| {
+                    // Converting the error to a status code logs it at error level. With a
+                    // handler, peers with unknown or already rejected certificates must not grow
+                    // the log that way. Other failures, such as an expired trusted certificate,
+                    // are still logged here.
+                    if store.has_rejected_certificate_handler()
+                        && matches!(
+                            err.status(),
+                            StatusCode::BadCertificateUntrusted
+                                | StatusCode::BadSecurityChecksFailed
+                        )
+                    {
+                        debug!("{err}");
+                        err.status()
+                    } else {
+                        StatusCode::from(err)
+                    }
+                })?;
             Some(cert)
         } else {
             None

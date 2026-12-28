@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{
@@ -6,6 +7,7 @@ use std::sync::{
 };
 
 use opcua_types::StatusCode;
+use tracing::{span, Event, Level, Metadata, Subscriber};
 
 use crate::{
     aes::calculate_cipher_text_size,
@@ -167,6 +169,63 @@ fn rejected_path(cert_store: &CertificateStore, cert: &X509) -> std::path::PathB
     cert_store
         .rejected_certs_dir()
         .join(CertificateStore::cert_file_name(cert))
+}
+
+thread_local! {
+    static WARNINGS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts the events at warn level or above on the thread that emits them.
+struct CountWarnings;
+
+impl Subscriber for CountWarnings {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() <= Level::WARN {
+            WARNINGS.with(|count| count.set(count.get() + 1));
+        }
+    }
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
+
+fn warnings_of(f: impl FnOnce()) -> usize {
+    let before = WARNINGS.with(Cell::get);
+    f();
+    WARNINGS.with(Cell::get) - before
+}
+
+#[test]
+fn rejected_cert_handler_lowers_warnings_to_debug() {
+    // Global rather than scoped, so that other tests running in parallel cannot cache the
+    // call sites as disabled.
+    tracing::subscriber::set_global_default(CountWarnings).expect("no other subscriber");
+
+    for with_handler in [false, true] {
+        let (tmp_dir, mut cert_store) = make_certificate_store();
+        if with_handler {
+            count_rejected_certs(&mut cert_store);
+        }
+        let (unknown, _) = make_test_cert_1024();
+        let (rejected, _) = make_test_cert_1024();
+        cert_store.store_rejected_cert(&rejected).unwrap();
+
+        for (cert, status) in [
+            (&unknown, StatusCode::BadCertificateUntrusted),
+            (&rejected, StatusCode::BadSecurityChecksFailed),
+        ] {
+            let warnings = warnings_of(|| assert_eq!(validate(&cert_store, cert), Err(status)));
+            assert_eq!(warnings == 0, with_handler, "{status}: {warnings} warnings");
+        }
+        drop(tmp_dir);
+    }
 }
 
 #[test]
