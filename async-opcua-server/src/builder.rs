@@ -346,6 +346,12 @@ impl ServerBuilder {
     /// The handler is not called for trusted certificates, for certificates already in the
     /// rejected folder, or when client certificates are trusted automatically.
     ///
+    /// With a handler, the messages about unknown certificates and certificates already in the
+    /// rejected folder are logged at debug level instead of warn, and the server does not log these
+    /// refusals at error level, so that clients that are not authenticated cannot grow the log.
+    /// Reporting them is up to the handler, which is not called for certificates already in the
+    /// rejected folder.
+    ///
     /// The certificate comes from a client that has not been authenticated. The handler runs
     /// synchronously while handling CreateSession with a read lock on the certificate store
     /// held, so it must return quickly and must not access the store. It may be called

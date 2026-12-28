@@ -144,6 +144,11 @@ impl CertificateStore {
     /// The handler is not called for trusted certificates, for certificates already in the
     /// rejected folder, or when unknown certificates are trusted automatically.
     ///
+    /// With a handler, the messages about unknown certificates and certificates already in the
+    /// rejected folder are logged at debug level instead of warn, so that peers that are not
+    /// authenticated cannot grow the log. Reporting them is up to the handler, which is not
+    /// called for certificates already in the rejected folder.
+    ///
     /// The certificate comes from a peer that has not been authenticated. The handler runs
     /// synchronously inside certificate validation (in the server, while handling
     /// CreateSession with a read lock on the store held), so it must return quickly and must
@@ -153,6 +158,11 @@ impl CertificateStore {
     /// administrator to see, and the certificate stays unknown: it is refused again next time.
     pub fn set_rejected_certificate_handler(&mut self, handler: RejectedCertificateHandler) {
         self.rejected_certificate_handler = Some(handler);
+    }
+
+    /// Whether a handler was set with [`CertificateStore::set_rejected_certificate_handler`].
+    pub fn has_rejected_certificate_handler(&self) -> bool {
+        self.rejected_certificate_handler.is_some()
     }
 
     /// Check expiration time of incoming certificates.
@@ -324,10 +334,19 @@ impl CertificateStore {
             }
             cert_path.push(&cert_file_name);
             if cert_path.exists() {
-                warn!(
-                    "Certificate {} is untrusted because it resides in the rejected directory",
-                    cert_file_name
-                );
+                // With a handler the application reports rejected certificates itself, so keep
+                // peers that are not authenticated from growing the log.
+                if self.rejected_certificate_handler.is_some() {
+                    debug!(
+                        "Certificate {} is untrusted because it resides in the rejected directory",
+                        cert_file_name
+                    );
+                } else {
+                    warn!(
+                        "Certificate {} is untrusted because it resides in the rejected directory",
+                        cert_file_name
+                    );
+                }
                 return Err(Error::new(
                     StatusCode::BadSecurityChecksFailed,
                     format!(
@@ -368,7 +387,7 @@ impl CertificateStore {
                 // Note that we drop through and still check the cert for validity
                 } else {
                     if let Some(handler) = &self.rejected_certificate_handler {
-                        warn!("Certificate {} is unknown and untrusted so it will be passed to the rejected certificate handler", cert_file_name);
+                        debug!("Certificate {} is unknown and untrusted so it will be passed to the rejected certificate handler", cert_file_name);
                         handler(cert);
                     } else {
                         warn!("Certificate {} is unknown and untrusted so it will be stored in rejected directory", cert_file_name);
