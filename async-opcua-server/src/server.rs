@@ -142,6 +142,9 @@ impl Server {
             certificate_store.set_trust_unknown_certs(true);
         }
         certificate_store.set_check_time(config.certificate_validation.check_time);
+        if let Some(handler) = builder.rejected_certificate_handler {
+            certificate_store.set_rejected_certificate_handler(handler);
+        }
 
         let config = Arc::new(config);
 

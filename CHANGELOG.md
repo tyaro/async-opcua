@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Server
+
+#### Added
+
+ - Add `ServerBuilder::with_rejected_certificate_handler()` and `CertificateStore::set_rejected_certificate_handler()`, which receive unknown client certificates instead of writing them to the rejected folder, so the application can limit what it stores.
+
 ## [0.19.0] - 2026-07-18
 
 A number of smaller fixes, as well as some improvements to codegen, and the release of the `async-opcua-codegen` crate.

@@ -726,3 +726,36 @@ async fn issued_token_test() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn unknown_client_cert_goes_to_rejected_certificate_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let server = test_server()
+        .trust_client_certs(false)
+        .with_rejected_certificate_handler(Arc::new(move |_: &X509| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    let mut tester = Tester::new(server, true).await;
+
+    let (_session, event_loop) = tester
+        .connect(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    event_loop.spawn();
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the handler is called");
+
+    let rejected = format!("./pki-server/{}/rejected", tester.test_id);
+    assert_eq!(std::fs::read_dir(rejected).unwrap().count(), 0);
+}

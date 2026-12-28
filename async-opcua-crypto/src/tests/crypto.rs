@@ -1,5 +1,9 @@
 use std::fs::File;
 use std::io::Write;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use opcua_types::StatusCode;
 
@@ -136,6 +140,89 @@ fn test_and_reject_application_instance_cert() {
     );
     assert!(result.is_err());
 
+    drop(tmp_dir);
+}
+
+fn count_rejected_certs(cert_store: &mut CertificateStore) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    cert_store.set_rejected_certificate_handler(Arc::new(move |_: &X509| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    calls
+}
+
+fn validate(cert_store: &CertificateStore, cert: &X509) -> Result<(), StatusCode> {
+    cert_store
+        .validate_or_reject_application_instance_cert(
+            cert,
+            SecurityPolicy::Basic128Rsa15,
+            None,
+            None,
+        )
+        .map_err(|e| e.status())
+}
+
+fn rejected_path(cert_store: &CertificateStore, cert: &X509) -> std::path::PathBuf {
+    cert_store
+        .rejected_certs_dir()
+        .join(CertificateStore::cert_file_name(cert))
+}
+
+#[test]
+fn rejected_cert_handler_replaces_storing() {
+    let (tmp_dir, mut cert_store) = make_certificate_store();
+    let calls = count_rejected_certs(&mut cert_store);
+    let (cert, _) = make_test_cert_1024();
+
+    // Nothing is stored, so the certificate stays unknown
+    for expected_calls in 1..=2 {
+        assert_eq!(
+            validate(&cert_store, &cert),
+            Err(StatusCode::BadCertificateUntrusted)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert!(!rejected_path(&cert_store, &cert).exists());
+    }
+    drop(tmp_dir);
+}
+
+#[test]
+fn rejected_cert_handler_is_only_called_for_unknown_certs() {
+    let (tmp_dir, mut cert_store) = make_certificate_store();
+    let calls = count_rejected_certs(&mut cert_store);
+
+    let (rejected, _) = make_test_cert_1024();
+    cert_store.store_rejected_cert(&rejected).unwrap();
+    assert_eq!(
+        validate(&cert_store, &rejected),
+        Err(StatusCode::BadSecurityChecksFailed)
+    );
+
+    let (trusted, _) = make_test_cert_1024();
+    let path = cert_store
+        .trusted_certs_dir()
+        .join(CertificateStore::cert_file_name(&trusted));
+    std::fs::write(path, trusted.to_der().unwrap()).unwrap();
+    assert_eq!(validate(&cert_store, &trusted), Ok(()));
+
+    cert_store.set_trust_unknown_certs(true);
+    let (unknown, _) = make_test_cert_1024();
+    assert_eq!(validate(&cert_store, &unknown), Ok(()));
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(tmp_dir);
+}
+
+#[test]
+fn unknown_cert_is_stored_as_rejected_without_handler() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let (cert, _) = make_test_cert_1024();
+    assert_eq!(
+        validate(&cert_store, &cert),
+        Err(StatusCode::BadCertificateUntrusted)
+    );
+    assert!(rejected_path(&cert_store, &cert).exists());
     drop(tmp_dir);
 }
 

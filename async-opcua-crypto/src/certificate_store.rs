@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use opcua_types::Error;
 use tracing::{debug, error, info, trace, warn};
@@ -30,6 +31,10 @@ const TRUSTED_CERTS_DIR: &str = "trusted";
 /// The directory holding rejected certificates
 const REJECTED_CERTS_DIR: &str = "rejected";
 
+/// Handler receiving certificates that are unknown to the store, see
+/// [`CertificateStore::set_rejected_certificate_handler`].
+pub type RejectedCertificateHandler = Arc<dyn Fn(&X509) + Send + Sync>;
+
 /// The certificate store manages the storage of a server/client's own certificate & private key
 /// and the trust / rejection of certificates from the other end.
 pub struct CertificateStore {
@@ -50,6 +55,8 @@ pub struct CertificateStore {
     /// into the trusted folder if this flag is set. Certs in the trusted folder must still pass
     /// validity checks.
     trust_unknown_certs: bool,
+    /// Replaces writing unknown certificates to the rejected folder.
+    rejected_certificate_handler: Option<RejectedCertificateHandler>,
 }
 
 impl CertificateStore {
@@ -64,6 +71,7 @@ impl CertificateStore {
             check_time: true,
             skip_verify_certs: false,
             trust_unknown_certs: false,
+            rejected_certificate_handler: None,
         }
     }
 
@@ -127,6 +135,24 @@ impl CertificateStore {
     /// untrusted certificates.
     pub fn set_trust_unknown_certs(&mut self, trust_unknown_certs: bool) {
         self.trust_unknown_certs = trust_unknown_certs;
+    }
+
+    /// Call `handler` for an unknown and untrusted certificate, instead of writing it to the
+    /// rejected folder. This lets the application limit the number, size and rate of what it
+    /// stores. The certificate is still refused with `BadCertificateUntrusted`.
+    ///
+    /// The handler is not called for trusted certificates, for certificates already in the
+    /// rejected folder, or when unknown certificates are trusted automatically.
+    ///
+    /// The certificate comes from a peer that has not been authenticated. The handler runs
+    /// synchronously inside certificate validation (in the server, while handling
+    /// CreateSession with a read lock on the store held), so it must return quickly and must
+    /// not access the store. It may be called concurrently from several connections.
+    ///
+    /// If the handler does not store the certificate, no record of it is left for an
+    /// administrator to see, and the certificate stays unknown: it is refused again next time.
+    pub fn set_rejected_certificate_handler(&mut self, handler: RejectedCertificateHandler) {
+        self.rejected_certificate_handler = Some(handler);
     }
 
     /// Check expiration time of incoming certificates.
@@ -341,8 +367,13 @@ impl CertificateStore {
                     let _ = self.store_trusted_cert(cert);
                 // Note that we drop through and still check the cert for validity
                 } else {
-                    warn!("Certificate {} is unknown and untrusted so it will be stored in rejected directory", cert_file_name);
-                    let _ = self.store_rejected_cert(cert);
+                    if let Some(handler) = &self.rejected_certificate_handler {
+                        warn!("Certificate {} is unknown and untrusted so it will be passed to the rejected certificate handler", cert_file_name);
+                        handler(cert);
+                    } else {
+                        warn!("Certificate {} is unknown and untrusted so it will be stored in rejected directory", cert_file_name);
+                        let _ = self.store_rejected_cert(cert);
+                    }
                     return Err(Error::new(
                         StatusCode::BadCertificateUntrusted,
                         format!("Certificate {} is unknown and untrusted", cert_file_name),
