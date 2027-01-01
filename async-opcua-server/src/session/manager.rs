@@ -22,6 +22,35 @@ use opcua_types::{
 
 use super::{instance::Session, message_handler::MessageHandler};
 
+/// Get the status code of an error caused by what the peer sent.
+///
+/// Converting an [`Error`] to a [`StatusCode`] logs it at error level. A peer which has not been
+/// authenticated yet must not be able to grow the log that way, so this logs at debug level.
+pub(super) fn refusal_status(err: Error) -> StatusCode {
+    debug!("{err}");
+    err.status()
+}
+
+/// Get the status code of a failure to authenticate a user. Refused identity tokens are logged
+/// at debug level, anything else may be a fault in the authenticator and is logged as an error.
+fn authentication_failure_status(err: Error) -> StatusCode {
+    match err.status() {
+        StatusCode::BadIdentityTokenInvalid
+        | StatusCode::BadIdentityTokenRejected
+        | StatusCode::BadUserAccessDenied
+        | StatusCode::BadUserSignatureInvalid
+        | StatusCode::BadCertificateInvalid
+        | StatusCode::BadSecurityPolicyRejected
+        | StatusCode::BadSecurityChecksFailed => refusal_status(err),
+        _ => err.into(),
+    }
+}
+
+/// Whether two certificates are the same, comparing their DER encoding.
+pub(super) fn is_same_certificate(a: &X509, b: &X509) -> bool {
+    matches!((a.to_der(), b.to_der()), (Ok(a), Ok(b)) if a == b)
+}
+
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
 
 pub(super) fn next_session_id() -> (NodeId, u32) {
@@ -72,17 +101,17 @@ impl SessionManager {
         }
 
         // TODO: Auditing and diagnostics.
-        let endpoints = self
-            .info
-            .new_endpoint_descriptions(request.endpoint_url.as_ref());
         // TODO request.endpoint_url should match hostname of server application certificate
-        // Find matching end points for this url
         if request.endpoint_url.is_empty() {
-            error!("Create session was passed an null endpoint url");
+            debug!("Create session was passed an null endpoint url");
             return Err(StatusCode::BadTcpEndpointUrlInvalid);
         }
 
-        let Some(endpoints) = endpoints else {
+        // Find matching end points for this url
+        let Some(endpoints) = self
+            .info
+            .new_endpoint_descriptions(request.endpoint_url.as_ref())
+        else {
             return Err(StatusCode::BadTcpEndpointUrlInvalid);
         };
 
@@ -91,36 +120,21 @@ impl SessionManager {
         if !matches!(security_policy, SecurityPolicy::None)
             && request.client_nonce.len() < self.info.config.session_nonce_length
         {
-            error!("Create session was passed a client nonce that is too short, expected at least {} bytes, got {}", 
+            debug!("Create session was passed a client nonce that is too short, expected at least {} bytes, got {}", 
                 self.info.config.session_nonce_length, request.client_nonce.len()
             );
             return Err(StatusCode::BadNonceInvalid);
         }
 
         let client_certificate = if security_policy != SecurityPolicy::None {
-            let cert = X509::from_byte_string(&request.client_certificate)?;
+            let cert =
+                X509::from_byte_string(&request.client_certificate).map_err(refusal_status)?;
             Self::verify_channel_certificate(channel, &cert)?;
             let store = trace_read_lock!(certificate_store);
             store
                 .validate_or_reject_application_instance_cert(&cert, security_policy, None, None)
-                .map_err(|err| {
-                    // Converting the error to a status code logs it at error level. With a
-                    // handler, peers with unknown or already rejected certificates must not grow
-                    // the log that way. Other failures, such as an expired trusted certificate,
-                    // are still logged here.
-                    if store.has_rejected_certificate_handler()
-                        && matches!(
-                            err.status(),
-                            StatusCode::BadCertificateUntrusted
-                                | StatusCode::BadSecurityChecksFailed
-                        )
-                    {
-                        debug!("{err}");
-                        err.status()
-                    } else {
-                        StatusCode::from(err)
-                    }
-                })?;
+                // The certificate store does its own logging of failures.
+                .map_err(refusal_status)?;
             Some(cert)
         } else {
             None
@@ -200,9 +214,12 @@ impl SessionManager {
         })
     }
 
-    /// Check that the certificate of a `CreateSession` request is the one the client opened the
-    /// secure channel with. Certificate chains are compared by their leading certificate, which
-    /// is the only one read from either message.
+    /// Check that `certificate`, which is that of a `CreateSession` request or of a session to
+    /// activate, is the one the client opened the secure channel with. Certificate chains are
+    /// compared by their leading certificate, which is the only one read from either message.
+    ///
+    /// Nothing is verified on a channel without a security policy, so it never matches, even if
+    /// the client sent a certificate when opening it.
     ///
     /// Refusals are logged at debug level only, since the peer has not been authenticated yet
     /// and must not be able to grow the log.
@@ -210,16 +227,14 @@ impl SessionManager {
         channel: &SecureChannel,
         certificate: &X509,
     ) -> Result<(), StatusCode> {
-        let matches = channel.remote_cert().is_some_and(|channel_certificate| {
-            matches!(
-                (channel_certificate.to_der(), certificate.to_der()),
-                (Ok(a), Ok(b)) if a == b
-            )
-        });
+        let matches = channel.security_policy() != SecurityPolicy::None
+            && channel
+                .remote_cert()
+                .is_some_and(|c| is_same_certificate(&c, certificate));
         if matches {
             Ok(())
         } else {
-            debug!("Create session was passed a client certificate which is not the one of the secure channel");
+            debug!("The client certificate of the session is not the one of the secure channel");
             Err(StatusCode::BadSecurityChecksFailed)
         }
     }
@@ -241,10 +256,11 @@ impl SessionManager {
                 )?;
                 Ok(())
             } else {
-                Err(Error::new(
-                    StatusCode::BadUnexpectedError,
-                    "Client signature verification failed, server has no server certificate",
-                ))
+                let message =
+                    "Client signature verification failed, server has no server certificate";
+                // The caller logs at debug level only, but this is a fault in the server.
+                error!("{message}");
+                Err(Error::new(StatusCode::BadUnexpectedError, message))
             }
         } else {
             Err(Error::new(
@@ -367,13 +383,19 @@ pub(crate) async fn activate_session(
             let session = trace_read_lock!(session_lck);
             session.validate_timed_out()?;
 
+            // The channel can't change before the session is activated below, since it is
+            // borrowed for the duration of this call.
+            if let Some(client_certificate) = session.client_certificate() {
+                SessionManager::verify_channel_certificate(channel, client_certificate)?;
+            }
+
             let endpoint_url = session.endpoint_url().to_string();
 
             if !mgr
                 .info
                 .endpoint_exists(&endpoint_url, security_policy, security_mode)
             {
-                error!("activate_session, Endpoint dues not exist for requested url & mode {}, {:?} / {:?}",
+                debug!("activate_session, Endpoint dues not exist for requested url & mode {}, {:?} / {:?}",
                 endpoint_url, security_policy, security_mode);
                 return Err(StatusCode::BadTcpEndpointUrlInvalid);
             }
@@ -384,7 +406,8 @@ pub(crate) async fn activate_session(
                     &mgr.info,
                     &session,
                     &request.client_signature,
-                )?;
+                )
+                .map_err(refusal_status)?;
             }
             (endpoint_url, session.session_nonce().clone())
         };
@@ -400,18 +423,17 @@ pub(crate) async fn activate_session(
             request.user_identity_token.clone(),
             &session_nonce,
         )
-        .await?;
+        .await
+        .map_err(authentication_failure_status)?;
 
     let (server_nonce, session_id) = {
         let mut session = trace_write_lock!(session_lck);
 
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
-            error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
+            debug!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
             return Err(StatusCode::BadSecureChannelIdInvalid);
-        } else {
-            // TODO additional secure channel validation here for client certificate and user identity
-            //  token
         }
+        // TODO additional validation here for user identity token
 
         // The session nonce was snapshotted above under a read lock, then `authenticate_endpoint`
         // awaited with no lock held. If a second, concurrent ActivateSession for the same session
@@ -458,12 +480,45 @@ pub(crate) async fn activate_session(
 
 #[cfg(test)]
 mod tests {
-    use opcua_crypto::random;
-    use opcua_types::{ApplicationDescription, MessageSecurityMode, NodeId, UAString};
+    use std::{path::Path, sync::Arc};
+
+    use opcua_core::{comms::secure_channel::SecureChannel, sync::RwLock};
+    use opcua_crypto::{random, CertificateStore, SecureChannelRole, SecurityPolicy, X509};
+    use opcua_types::{ApplicationDescription, MessageSecurityMode, NodeId, StatusCode, UAString};
 
     use crate::{authenticator::UserToken, identity_token::IdentityToken, ServerBuilder};
 
-    use super::{nonce_still_current, Session};
+    use super::{nonce_still_current, Session, SessionManager};
+
+    #[test]
+    fn channel_certificate_only_matches_on_a_secured_channel() {
+        let certificate = || {
+            X509::cert_and_pkey(&ApplicationDescription::default().into())
+                .unwrap()
+                .0
+        };
+        let (own, other) = (certificate(), certificate());
+        let mut channel = SecureChannel::new(
+            Arc::new(RwLock::new(CertificateStore::new(Path::new(
+                "./does-not-exist",
+            )))),
+            SecureChannelRole::Server,
+            Default::default(),
+        );
+        let verify = |channel: &SecureChannel, certificate: &X509| {
+            SessionManager::verify_channel_certificate(channel, certificate)
+        };
+        let refused = Err(StatusCode::BadSecurityChecksFailed);
+
+        channel.set_security_policy(SecurityPolicy::Basic256Sha256);
+        assert_eq!(verify(&channel, &own), refused);
+        channel.set_remote_cert(Some(own.clone()));
+        assert_eq!(verify(&channel, &own), Ok(()));
+        assert_eq!(verify(&channel, &other), refused);
+
+        channel.set_security_policy(SecurityPolicy::None);
+        assert_eq!(verify(&channel, &own), refused);
+    }
 
     /// `nonce_still_current` is what `activate_session` re-checks under the write lock that
     /// commits an activation, guarding against a stale nonce (captured before an intervening

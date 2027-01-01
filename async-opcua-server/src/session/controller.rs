@@ -19,9 +19,9 @@ use opcua_core::{
 };
 use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy, X509};
 use opcua_types::{
-    ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
-    OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader, SecurityTokenRequestType,
-    ServiceFault, StatusCode,
+    ByteString, ChannelSecurityToken, DateTime, Error, FindServersResponse, GetEndpointsResponse,
+    MessageSecurityMode, OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader,
+    SecurityTokenRequestType, ServiceFault, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_futures::Instrument;
@@ -37,7 +37,9 @@ use crate::{
 
 use super::{
     instance::Session,
-    manager::{activate_session, close_session, SessionManager},
+    manager::{
+        activate_session, close_session, is_same_certificate, refusal_status, SessionManager,
+    },
     message_handler::MessageHandler,
 };
 
@@ -254,6 +256,14 @@ impl SessionController {
                 }
                 res = self.transport.poll(&mut self.channel) => {
                     match res {
+                        // Nothing more is handled once the connection is being closed, we only
+                        // finish sending what is already queued.
+                        TransportPollResult::IncomingMessage(_)
+                        | TransportPollResult::RecoverableError(..)
+                            if self.transport.is_closing() =>
+                        {
+                            debug!("Ignoring message received while closing the connection");
+                        }
                         TransportPollResult::IncomingMessage(req) => {
                             if matches!(self.process_request(req).await, RequestProcessResult::Close) {
                                 self.transport.set_closing();
@@ -653,6 +663,15 @@ impl SessionController {
         Ok((id, session, user_token))
     }
 
+    /// Handle a request to open or renew the secure channel.
+    ///
+    /// The channel can only be opened once per connection.
+    ///
+    /// The channel is only changed if this succeeds. On failure the caller must close the
+    /// connection after sending the fault, which is then still secured the way the channel was.
+    ///
+    /// Requests refused because of what the client sent are logged at debug level only, since
+    /// the client has not been authenticated yet and must not be able to grow the log.
     fn open_secure_channel(
         &mut self,
         security_header: &SecurityHeader,
@@ -662,83 +681,118 @@ impl SessionController {
         let security_header = match security_header {
             SecurityHeader::Asymmetric(security_header) => security_header,
             _ => {
-                error!("Secure channel request message does not have asymmetric security header");
+                debug!("Secure channel request message does not have asymmetric security header");
                 return Err(StatusCode::BadUnexpectedError);
             }
         };
 
+        // A connection carries a single secure channel, which can only be renewed.
+        if request.request_type == SecurityTokenRequestType::Issue
+            && self.secure_channel_state.issued
+        {
+            debug!("Asked to issue token on connection that already has a secure channel");
+            return Err(StatusCode::BadSecurityChecksFailed);
+        }
+
         // Must compare protocol version to the one from HELLO
         if request.client_protocol_version != client_protocol_version {
-            error!(
+            debug!(
                 "Client sent a different protocol version than it did in the HELLO - {} vs {}",
                 request.client_protocol_version, client_protocol_version
             );
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadProtocolVersionUnsupported,
-            )
-            .into());
+            return Err(StatusCode::BadProtocolVersionUnsupported);
         }
 
+        // Check the requested security mode
+        let security_mode = request.security_mode;
+        debug!("Message security mode == {:?}", security_mode);
+        if matches!(security_mode, MessageSecurityMode::Invalid) {
+            debug!("Security mode is invalid");
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+
+        let security_policy =
+            SecurityPolicy::from_uri(security_header.security_policy_uri.as_ref());
+        let client_certificate = if security_header.sender_certificate.is_null_or_empty() {
+            None
+        } else {
+            Some(
+                X509::from_byte_string(&security_header.sender_certificate)
+                    .map_err(refusal_status)?,
+            )
+        };
+
         // Test the request type
-        let secure_channel_id = match request.request_type {
+        let is_renew = match request.request_type {
             SecurityTokenRequestType::Issue => {
                 trace!("Request type == Issue");
-                // check to see if renew has been called before or not
-                if self.secure_channel_state.renew_count > 0 {
-                    error!("Asked to issue token on session that has called renew before");
-                }
-                self.secure_channel_state.create_secure_channel_id()
+                false
             }
             SecurityTokenRequestType::Renew => {
                 trace!("Request type == Renew");
 
-                // Check for a duplicate nonce. It is invalid for the renew to use the same nonce
-                // as was used for last issue/renew. It doesn't matter when policy is none.
-                if self.channel.security_policy() != SecurityPolicy::None
-                    && request.client_nonce.as_ref() == self.channel.remote_nonce()
-                {
-                    error!("Client reused a nonce for a renew");
-                    return Ok(ServiceFault::new(
-                        &request.request_header,
-                        StatusCode::BadNonceInvalid,
-                    )
-                    .into());
-                }
-
                 // check to see if the secure channel has been issued before or not
                 if !self.secure_channel_state.issued {
-                    error!("Asked to renew token on session that has never issued token");
+                    debug!("Asked to renew token on session that has never issued token");
                     return Err(StatusCode::BadUnexpectedError);
                 }
-                self.secure_channel_state.renew_count += 1;
-                self.channel.secure_channel_id()
+
+                verify_renewed_security(
+                    &self.channel,
+                    security_policy,
+                    security_mode,
+                    client_certificate.as_ref(),
+                )?;
+
+                // Check for a duplicate nonce. It is invalid for the renew to use the same nonce
+                // as was used for last issue/renew. It doesn't matter when policy is none.
+                if security_policy != SecurityPolicy::None
+                    && request.client_nonce.as_ref() == self.channel.remote_nonce()
+                {
+                    debug!("Client reused a nonce for a renew");
+                    return Err(StatusCode::BadNonceInvalid);
+                }
+                true
             }
         };
 
-        // Check the requested security mode
-        debug!("Message security mode == {:?}", request.security_mode);
-        if matches!(request.security_mode, MessageSecurityMode::Invalid) {
-            error!("Security mode is invalid");
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadSecurityModeRejected,
-            )
-            .into());
+        // There is either no security at all, or both a security policy and a mode using it.
+        if (security_policy == SecurityPolicy::None) != (security_mode == MessageSecurityMode::None)
+        {
+            debug!("Security mode {security_mode:?} can't be used with security policy {security_policy:?}");
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+
+        if security_policy != SecurityPolicy::None
+            && request.client_nonce.len() != security_policy.secure_channel_nonce_length()
+        {
+            debug!(
+                "Nonce is invalid length {}, expecting {}",
+                request.client_nonce.len(),
+                security_policy.secure_channel_nonce_length()
+            );
+            return Err(StatusCode::BadNonceInvalid);
         }
 
         // Process the request
-        self.secure_channel_state.issued = true;
+        let previous = (
+            self.channel.security_policy(),
+            self.channel.security_mode(),
+            self.channel.secure_channel_id(),
+            self.channel.token_id(),
+            self.channel.remote_cert(),
+        );
 
         // Create a new secure channel info
-        let security_mode = request.security_mode;
+        self.channel.set_security_policy(security_policy);
         self.channel.set_security_mode(security_mode);
         self.channel
             .set_token_id(self.secure_channel_state.create_token_id());
-        self.channel.set_secure_channel_id(secure_channel_id);
-        self.channel
-            .set_remote_cert_from_byte_string(&security_header.sender_certificate)?;
-        self.client_certificate = self.channel.remote_cert().map(Arc::new);
+        if !is_renew {
+            self.channel
+                .set_secure_channel_id(self.secure_channel_state.create_secure_channel_id());
+        }
+        self.channel.set_remote_cert(client_certificate);
 
         let revised_lifetime = self
             .info
@@ -747,19 +801,19 @@ impl SessionController {
             .min(request.requested_lifetime);
         self.channel.set_token_lifetime(revised_lifetime);
 
-        self.channel
-            .validate_secure_channel_nonce_length(&request.client_nonce)?;
-        self.channel
-            .set_remote_nonce_from_byte_string(&request.client_nonce)?;
-        self.channel.begin_diffie_hellman_exchange();
-
-        let security_policy = self.channel.security_policy();
-        if security_policy != SecurityPolicy::None
-            && (security_mode == MessageSecurityMode::Sign
-                || security_mode == MessageSecurityMode::SignAndEncrypt)
-        {
-            self.channel.derive_keys()?;
+        if let Err(e) = self.exchange_keys(&request.client_nonce) {
+            let (security_policy, security_mode, secure_channel_id, token_id, remote_cert) =
+                previous;
+            self.channel.set_security_policy(security_policy);
+            self.channel.set_security_mode(security_mode);
+            self.channel.set_secure_channel_id(secure_channel_id);
+            self.channel.set_token_id(token_id);
+            self.channel.set_remote_cert(remote_cert);
+            return Err(e.into());
         }
+
+        self.client_certificate = self.channel.remote_cert().map(Arc::new);
+        self.secure_channel_state.issued = true;
 
         let response = OpenSecureChannelResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
@@ -774,13 +828,53 @@ impl SessionController {
         };
         Ok(response.into())
     }
+
+    /// Generate a server nonce, and derive keys from it and the client nonce if the channel
+    /// is secured.
+    fn exchange_keys(&mut self, client_nonce: &ByteString) -> Result<(), Error> {
+        self.channel
+            .set_remote_nonce_from_byte_string(client_nonce)?;
+        self.channel.begin_diffie_hellman_exchange();
+
+        if self.channel.security_policy() != SecurityPolicy::None
+            && matches!(
+                self.channel.security_mode(),
+                MessageSecurityMode::Sign | MessageSecurityMode::SignAndEncrypt
+            )
+        {
+            self.channel.derive_keys()?;
+        }
+        Ok(())
+    }
+}
+
+/// Check that a request to renew `channel` has the security policy, security mode and client
+/// certificate that the channel was opened with.
+fn verify_renewed_security(
+    channel: &SecureChannel,
+    security_policy: SecurityPolicy,
+    security_mode: MessageSecurityMode,
+    client_certificate: Option<&X509>,
+) -> Result<(), StatusCode> {
+    let same_certificate = match (channel.remote_cert(), client_certificate) {
+        (Some(a), Some(b)) => is_same_certificate(&a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same_certificate
+        && channel.security_policy() == security_policy
+        && channel.security_mode() == security_mode
+    {
+        Ok(())
+    } else {
+        debug!("Asked to renew token with a different security policy, security mode or client certificate");
+        Err(StatusCode::BadSecurityChecksFailed)
+    }
 }
 
 struct SecureChannelState {
     // Issued flag
     issued: bool,
-    // Renew count, debugging
-    renew_count: usize,
     // Last secure channel id
     secure_channel_id: Arc<AtomicHandle>,
     /// Last token id number
@@ -792,7 +886,6 @@ impl SecureChannelState {
         SecureChannelState {
             secure_channel_id: handle,
             issued: false,
-            renew_count: 0,
             last_token_id: 0,
         }
     }
