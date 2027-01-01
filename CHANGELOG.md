@@ -13,7 +13,10 @@
 
  - `CreateSession` requests on a secured channel are refused with `BadSecurityChecksFailed` unless their client certificate is the one the secure channel was opened with.
  - `ActivateSession` requests for a session created with a client certificate are refused with `BadSecurityChecksFailed` unless they arrive on a secured channel opened with the same certificate. The security policy and mode may still differ.
- - Requests to create or activate a session which are refused because of what the client sent are logged at debug level instead of error.
+ - Renewing a secure channel is refused with `BadSecurityChecksFailed` unless the security policy, security mode and client certificate are the ones it was opened with.
+ - The connection is closed whenever opening or renewing a secure channel fails. This now includes an unsupported protocol version, an invalid security mode and a reused nonce. The security of the channel stays as it was until then, and messages received while closing are ignored.
+ - `OpenSecureChannel` messages containing any other request are refused.
+ - Requests to open a secure channel, or to create or activate a session, which are refused because of what the client sent are logged at debug level instead of error.
 
 ## [0.19.0] - 2026-07-18
 

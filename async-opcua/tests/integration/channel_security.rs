@@ -5,19 +5,37 @@ use std::{sync::Arc, time::Duration};
 
 use opcua::{
     client::{Client, IdentityToken, Session},
-    crypto::{create_signature_data, random, CertificateStore, PrivateKey, SecurityPolicy, X509},
+    crypto::{
+        create_signature_data, random, CertificateStore, PrivateKey, SecureChannelRole,
+        SecurityPolicy, X509,
+    },
     server::node_manager::RequestChannelSecurity,
     types::{
         ActivateSessionRequest, AnonymousIdentityToken, ApplicationDescription, AttributeId,
         ByteString, CreateSessionRequest, CreateSessionResponse, DataValue, ExtensionObject,
-        MessageSecurityMode, NodeId, NumericRange, RequestHeader, StatusCode, UserTokenType,
-        Variant, WriteRequest, WriteValue,
+        GetEndpointsRequest, MessageSecurityMode, NodeId, NumericRange, OpenSecureChannelRequest,
+        OpenSecureChannelResponse, RequestHeader, SecurityTokenRequestType, SimpleBinaryEncodable,
+        StatusCode, UserTokenType, Variant, WriteRequest, WriteValue,
     },
 };
 use opcua_client::AsyncSecureChannel;
-use opcua_core::ResponseMessage;
+use opcua_core::{
+    comms::{
+        chunker::Chunker,
+        message_chunk::{MessageChunk, MessageChunkType, MessageIsFinalType},
+        secure_channel::SecureChannel,
+        sequence_number::SequenceNumberHandle,
+        tcp_types::HelloMessage,
+    },
+    sync::RwLock,
+    RequestMessage, ResponseMessage,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
-use super::utils::{default_client, test_server, TestNodeManager, Tester, WriteSecurity};
+use super::utils::{default_client, hostname, test_server, TestNodeManager, Tester, WriteSecurity};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -519,4 +537,337 @@ async fn unsecured_session_can_only_be_moved_to_an_unsecured_channel() {
         .await,
         StatusCode::BadUnexpectedError,
     );
+}
+
+/// A connection where the messages to send are put together by the test, for requests that the
+/// client does not make.
+struct RawConnection {
+    stream: TcpStream,
+    sequence_numbers: SequenceNumberHandle,
+    request_id: u32,
+}
+
+impl RawConnection {
+    async fn connect(tester: &Tester) -> Self {
+        let mut stream = TcpStream::connect((hostname(), tester.addr.port()))
+            .await
+            .unwrap();
+        let hello = HelloMessage::new(&tester.endpoint(), 65535, 65535, 0, 0);
+        stream.write_all(&hello.encode_to_vec()).await.unwrap();
+        let mut connection = Self {
+            stream,
+            sequence_numbers: SequenceNumberHandle::new(true),
+            request_id: 0,
+        };
+        let ack = connection.read_message().await.unwrap();
+        assert_eq!(&ack[..3], b"ACK");
+        connection
+    }
+
+    /// Read the next message, or `None` if the server closed the connection.
+    async fn read_message(&mut self) -> Option<Vec<u8>> {
+        let read = async {
+            let mut data = vec![0u8; 8];
+            self.stream.read_exact(&mut data).await.ok()?;
+            let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            data.resize(size, 0);
+            self.stream.read_exact(&mut data[8..]).await.ok()?;
+            Some(data)
+        };
+        tokio::time::timeout(TIMEOUT, read).await.unwrap()
+    }
+
+    /// Secure `request` using `channel`, without sending it.
+    fn secure(&mut self, channel: &SecureChannel, request: impl Into<RequestMessage>) -> Vec<u8> {
+        self.request_id += 1;
+        let chunks = Chunker::encode(
+            self.sequence_numbers.clone(),
+            self.request_id,
+            0,
+            0,
+            channel,
+            &request.into(),
+        )
+        .unwrap();
+        assert_eq!(chunks.len(), 1);
+        self.sequence_numbers.increment(1);
+        secure_chunk(channel, &chunks[0])
+    }
+
+    async fn send(&mut self, data: &[u8]) {
+        self.stream.write_all(data).await.unwrap();
+    }
+
+    /// Read a response which is secured the way `channel` is, or `None` if the connection
+    /// was closed.
+    async fn response(&mut self, channel: &SecureChannel) -> Option<ResponseMessage> {
+        let data = self.read_message().await?;
+        assert_ne!(&data[..3], b"ERR");
+        let chunk = channel.verify_and_remove_security(data.into()).unwrap();
+        Some(Chunker::decode(&[chunk], channel, None).unwrap())
+    }
+
+    /// Open `channel`, and check that it can be used.
+    async fn open(tester: &Tester, channel: &mut SecureChannel) -> Self {
+        let mut connection = Self::connect(tester).await;
+        let request = open_request(channel, SecurityTokenRequestType::Issue);
+        let data = connection.secure(channel, request);
+        connection.send(&data).await;
+        match connection.response(channel).await.unwrap() {
+            ResponseMessage::OpenSecureChannel(r) => finish_open(channel, &r),
+            r => panic!("unexpected response: {r:?}"),
+        }
+        connection.assert_usable(tester, channel).await;
+        connection
+    }
+
+    async fn assert_usable(&mut self, tester: &Tester, channel: &SecureChannel) {
+        let data = self.secure(channel, get_endpoints(tester));
+        self.send(&data).await;
+        match self.response(channel).await.unwrap() {
+            ResponseMessage::GetEndpoints(_) => (),
+            r => panic!("unexpected response: {r:?}"),
+        }
+    }
+}
+
+fn secure_chunk(channel: &SecureChannel, chunk: &MessageChunk) -> Vec<u8> {
+    let mut data = vec![0u8; 65535];
+    let size = channel.apply_security(chunk, &mut data).unwrap();
+    data.truncate(size);
+    data
+}
+
+/// The client side of a secure channel using the certificate of `client`.
+fn client_channel(
+    tester: &Tester,
+    client: &Client,
+    policy: SecurityPolicy,
+    mode: MessageSecurityMode,
+) -> SecureChannel {
+    let mut channel = SecureChannel::new(
+        client.certificate_store().clone(),
+        SecureChannelRole::Client,
+        Arc::new(RwLock::new(Default::default())),
+    );
+    channel.set_security_policy(policy);
+    channel.set_security_mode(mode);
+    channel
+        .set_remote_cert_from_byte_string(&tester.handle.info().server_certificate_as_byte_string())
+        .unwrap();
+    channel
+}
+
+fn open_request(
+    channel: &mut SecureChannel,
+    request_type: SecurityTokenRequestType,
+) -> OpenSecureChannelRequest {
+    channel.begin_diffie_hellman_exchange();
+    OpenSecureChannelRequest {
+        request_header: RequestHeader::default(),
+        client_protocol_version: 0,
+        request_type,
+        security_mode: channel.security_mode(),
+        client_nonce: channel.local_nonce_as_byte_string(),
+        requested_lifetime: 60_000,
+    }
+}
+
+fn finish_open(channel: &mut SecureChannel, response: &OpenSecureChannelResponse) {
+    channel.set_security_token(response.security_token.clone());
+    if channel.security_policy() != SecurityPolicy::None {
+        channel
+            .set_remote_nonce_from_byte_string(&response.server_nonce)
+            .unwrap();
+        channel.derive_keys().unwrap();
+    }
+}
+
+fn get_endpoints(tester: &Tester) -> GetEndpointsRequest {
+    GetEndpointsRequest {
+        endpoint_url: tester.endpoint().into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn renew_with_the_same_security_keeps_the_channel() {
+    let (tester, _nm, _) = start().await;
+    for (policy, mode) in [
+        (SecurityPolicy::None, MessageSecurityMode::None),
+        (SecurityPolicy::Basic256Sha256, MessageSecurityMode::Sign),
+        (
+            SecurityPolicy::Aes256Sha256RsaPss,
+            MessageSecurityMode::SignAndEncrypt,
+        ),
+    ] {
+        let mut channel = client_channel(&tester, &tester.client, policy, mode);
+        let mut connection = RawConnection::open(&tester, &mut channel).await;
+        let id = channel.secure_channel_id();
+
+        for _ in 0..2 {
+            let request = open_request(&mut channel, SecurityTokenRequestType::Renew);
+            let data = connection.secure(&channel, request);
+            connection.send(&data).await;
+            match connection.response(&channel).await.unwrap() {
+                ResponseMessage::OpenSecureChannel(r) => finish_open(&mut channel, &r),
+                r => panic!("unexpected response: {r:?}"),
+            }
+            assert_eq!(channel.secure_channel_id(), id);
+            connection.assert_usable(&tester, &channel).await;
+        }
+    }
+}
+
+/// Renew a channel opened with Basic256Sha256 and SignAndEncrypt using `renewal`, and check that
+/// this is refused and the connection closed, without handling what is sent after it.
+async fn assert_renew_refused(tester: &Tester, mut renewal: SecureChannel, expected: StatusCode) {
+    let mut channel = client_channel(
+        tester,
+        &tester.client,
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    );
+    let mut connection = RawConnection::open(tester, &mut channel).await;
+
+    renewal.set_secure_channel_id(channel.secure_channel_id());
+    let request = open_request(&mut renewal, SecurityTokenRequestType::Renew);
+    let mut data = connection.secure(&renewal, request);
+    data.extend(connection.secure(&channel, get_endpoints(tester)));
+    connection.send(&data).await;
+
+    // The fault is secured the way the channel was before the request.
+    assert_fault(connection.response(&channel).await.unwrap(), expected);
+    assert!(connection.response(&channel).await.is_none());
+}
+
+#[tokio::test]
+async fn renew_with_another_security_policy_is_refused() {
+    let (tester, _nm, _) = start().await;
+    for (policy, mode) in [
+        (
+            SecurityPolicy::Aes256Sha256RsaPss,
+            MessageSecurityMode::SignAndEncrypt,
+        ),
+        (SecurityPolicy::None, MessageSecurityMode::None),
+        (SecurityPolicy::None, MessageSecurityMode::SignAndEncrypt),
+    ] {
+        let renewal = client_channel(&tester, &tester.client, policy, mode);
+        assert_renew_refused(&tester, renewal, StatusCode::BadSecurityChecksFailed).await;
+    }
+}
+
+#[tokio::test]
+async fn renew_with_another_security_mode_is_refused() {
+    let (tester, _nm, _) = start().await;
+    let renewal = client_channel(
+        &tester,
+        &tester.client,
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::Sign,
+    );
+    assert_renew_refused(&tester, renewal, StatusCode::BadSecurityChecksFailed).await;
+}
+
+#[tokio::test]
+async fn renew_with_another_certificate_is_refused() {
+    let (tester, _nm, _) = start().await;
+    let other_client = default_client(tester.test_id, false)
+        .pki_dir(format!("./pki-client/{}-other", tester.test_id))
+        .client()
+        .unwrap();
+    let renewal = client_channel(
+        &tester,
+        &other_client,
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    );
+    assert_renew_refused(&tester, renewal, StatusCode::BadSecurityChecksFailed).await;
+}
+
+#[tokio::test]
+async fn incomplete_renew_does_not_change_the_security_of_the_channel() {
+    let (tester, _nm, _) = start().await;
+    let mut channel = client_channel(
+        &tester,
+        &tester.client,
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    );
+    let mut connection = RawConnection::open(&tester, &mut channel).await;
+
+    let mut renewal = client_channel(
+        &tester,
+        &tester.client,
+        SecurityPolicy::None,
+        MessageSecurityMode::None,
+    );
+    renewal.set_secure_channel_id(channel.secure_channel_id());
+
+    // The first chunk of a request, which is then aborted.
+    for is_final in [
+        MessageIsFinalType::Intermediate,
+        MessageIsFinalType::FinalError,
+    ] {
+        let chunk = MessageChunk::new(
+            connection.sequence_numbers.current(),
+            100,
+            MessageChunkType::OpenSecureChannel,
+            is_final,
+            &renewal,
+            &[0; 8],
+        )
+        .unwrap();
+        connection.send(&secure_chunk(&renewal, &chunk)).await;
+    }
+    connection.sequence_numbers.increment(1);
+
+    connection.assert_usable(&tester, &channel).await;
+}
+
+#[tokio::test]
+async fn service_request_in_an_open_secure_channel_message_is_refused() {
+    let (tester, _nm, _) = start().await;
+    let mut channel = client_channel(
+        &tester,
+        &tester.client,
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    );
+    let mut connection = RawConnection::open(&tester, &mut channel).await;
+
+    let mut unsecured = client_channel(
+        &tester,
+        &tester.client,
+        SecurityPolicy::None,
+        MessageSecurityMode::None,
+    );
+    unsecured.set_secure_channel_id(channel.secure_channel_id());
+
+    // Get the encoded request from a regular message.
+    let request: RequestMessage = get_endpoints(&tester).into();
+    let message = Chunker::encode(
+        connection.sequence_numbers.clone(),
+        100,
+        0,
+        0,
+        &unsecured,
+        &request,
+    )
+    .unwrap()
+    .remove(0);
+    let body_offset = message.chunk_info(&unsecured).unwrap().body_offset;
+    let chunk = MessageChunk::new(
+        connection.sequence_numbers.current(),
+        100,
+        MessageChunkType::OpenSecureChannel,
+        MessageIsFinalType::Final,
+        &unsecured,
+        &message.data[body_offset..],
+    )
+    .unwrap();
+    connection.send(&secure_chunk(&unsecured, &chunk)).await;
+
+    assert_eq!(&connection.read_message().await.unwrap()[..3], b"ERR");
+    assert!(connection.read_message().await.is_none());
 }
