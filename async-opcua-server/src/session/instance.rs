@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use tracing::error;
+use tracing::debug;
 
 use super::continuation_points::ContinuationPoint;
 use super::manager::next_session_id;
@@ -131,7 +131,7 @@ impl Session {
 
         if self.session_timeout < elapsed {
             // This will eventually be collected by the timeout monitor.
-            error!("Session has timed out because too much time has elapsed between service calls - elapsed time = {}ms", elapsed.as_millis());
+            debug!("Session has timed out because too much time has elapsed between service calls - elapsed time = {}ms", elapsed.as_millis());
             Err(StatusCode::BadSessionIdInvalid)
         } else {
             Ok(())

@@ -12,6 +12,8 @@
 #### Fixed
 
  - `CreateSession` requests on a secured channel are refused with `BadSecurityChecksFailed` unless their client certificate is the one the secure channel was opened with.
+ - `ActivateSession` requests for a session created with a client certificate are refused with `BadSecurityChecksFailed` unless they arrive on a secured channel opened with the same certificate. The security policy and mode may still differ.
+ - Requests to create or activate a session which are refused because of what the client sent are logged at debug level instead of error.
 
 ## [0.19.0] - 2026-07-18
 
