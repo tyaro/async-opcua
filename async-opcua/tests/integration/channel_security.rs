@@ -721,18 +721,38 @@ async fn renew_with_the_same_security_keeps_the_channel() {
 
 /// Renew a channel opened with Basic256Sha256 and SignAndEncrypt using `renewal`, and check that
 /// this is refused and the connection closed, without handling what is sent after it.
-async fn assert_renew_refused(tester: &Tester, mut renewal: SecureChannel, expected: StatusCode) {
-    let mut channel = client_channel(
+async fn assert_renew_refused(tester: &Tester, renewal: SecureChannel, expected: StatusCode) {
+    let channel = client_channel(
         tester,
         &tester.client,
         SecurityPolicy::Basic256Sha256,
         MessageSecurityMode::SignAndEncrypt,
     );
+    assert_second_open_refused(
+        tester,
+        channel,
+        renewal,
+        SecurityTokenRequestType::Renew,
+        expected,
+    )
+    .await;
+}
+
+/// Open `channel`, then send another open request of the given type on the same connection
+/// using `second`, and check that this is refused and the connection closed, without handling
+/// what is sent after it.
+async fn assert_second_open_refused(
+    tester: &Tester,
+    mut channel: SecureChannel,
+    mut second: SecureChannel,
+    request_type: SecurityTokenRequestType,
+    expected: StatusCode,
+) {
     let mut connection = RawConnection::open(tester, &mut channel).await;
 
-    renewal.set_secure_channel_id(channel.secure_channel_id());
-    let request = open_request(&mut renewal, SecurityTokenRequestType::Renew);
-    let mut data = connection.secure(&renewal, request);
+    second.set_secure_channel_id(channel.secure_channel_id());
+    let request = open_request(&mut second, request_type);
+    let mut data = connection.secure(&second, request);
     data.extend(connection.secure(&channel, get_endpoints(tester)));
     connection.send(&data).await;
 
@@ -783,6 +803,27 @@ async fn renew_with_another_certificate_is_refused() {
         MessageSecurityMode::SignAndEncrypt,
     );
     assert_renew_refused(&tester, renewal, StatusCode::BadSecurityChecksFailed).await;
+}
+
+#[tokio::test]
+async fn secure_channel_can_only_be_issued_once_per_connection() {
+    let (tester, _nm, _) = start().await;
+    for (policy, mode) in [
+        (SecurityPolicy::None, MessageSecurityMode::None),
+        (
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        ),
+    ] {
+        assert_second_open_refused(
+            &tester,
+            client_channel(&tester, &tester.client, policy, mode),
+            client_channel(&tester, &tester.client, policy, mode),
+            SecurityTokenRequestType::Issue,
+            StatusCode::BadSecurityChecksFailed,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

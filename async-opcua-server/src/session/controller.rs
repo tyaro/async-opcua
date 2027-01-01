@@ -665,6 +665,8 @@ impl SessionController {
 
     /// Handle a request to open or renew the secure channel.
     ///
+    /// The channel can only be opened once per connection.
+    ///
     /// The channel is only changed if this succeeds. On failure the caller must close the
     /// connection after sending the fault, which is then still secured the way the channel was.
     ///
@@ -683,6 +685,14 @@ impl SessionController {
                 return Err(StatusCode::BadUnexpectedError);
             }
         };
+
+        // A connection carries a single secure channel, which can only be renewed.
+        if request.request_type == SecurityTokenRequestType::Issue
+            && self.secure_channel_state.issued
+        {
+            debug!("Asked to issue token on connection that already has a secure channel");
+            return Err(StatusCode::BadSecurityChecksFailed);
+        }
 
         // Must compare protocol version to the one from HELLO
         if request.client_protocol_version != client_protocol_version {
@@ -716,10 +726,6 @@ impl SessionController {
         let is_renew = match request.request_type {
             SecurityTokenRequestType::Issue => {
                 trace!("Request type == Issue");
-                // check to see if renew has been called before or not
-                if self.secure_channel_state.renew_count > 0 {
-                    debug!("Asked to issue token on session that has called renew before");
-                }
                 false
             }
             SecurityTokenRequestType::Renew => {
@@ -801,9 +807,6 @@ impl SessionController {
 
         self.client_certificate = self.channel.remote_cert().map(Arc::new);
         self.secure_channel_state.issued = true;
-        if is_renew {
-            self.secure_channel_state.renew_count += 1;
-        }
 
         let response = OpenSecureChannelResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
@@ -865,8 +868,6 @@ fn verify_renewed_security(
 struct SecureChannelState {
     // Issued flag
     issued: bool,
-    // Renew count, debugging
-    renew_count: usize,
     // Last secure channel id
     secure_channel_id: Arc<AtomicHandle>,
     /// Last token id number
@@ -878,7 +879,6 @@ impl SecureChannelState {
         SecureChannelState {
             secure_channel_id: handle,
             issued: false,
-            renew_count: 0,
             last_token_id: 0,
         }
     }
