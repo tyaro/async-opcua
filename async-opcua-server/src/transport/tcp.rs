@@ -7,14 +7,14 @@ use opcua_core::{
     comms::{
         buffer::SendBuffer,
         chunker::Chunker,
-        message_chunk::{MessageChunk, MessageIsFinalType},
+        message_chunk::{MessageChunk, MessageChunkType, MessageIsFinalType},
         message_chunk_info::ChunkInfo,
         secure_channel::SecureChannel,
         sequence_number::SequenceNumberHandle,
         tcp_codec::{Message, TcpCodec},
         tcp_types::{AcknowledgeMessage, ErrorMessage},
     },
-    RequestMessage, ResponseMessage,
+    MessageType, RequestMessage, ResponseMessage,
 };
 use tracing::error;
 use tracing_futures::Instrument;
@@ -385,6 +385,23 @@ impl TcpTransport {
             Message::Chunk(chunk) => {
                 let header = chunk.message_header(&channel.decoding_options())?;
 
+                // Messages that open or close a secure channel always consist of a single, final
+                // chunk. Check this before the chunk is processed in any way.
+                if header.message_type != MessageChunkType::Message {
+                    if header.is_final != MessageIsFinalType::Final {
+                        return Err(Error::new(
+                            StatusCode::BadTcpMessageTypeInvalid,
+                            "Messages opening or closing a secure channel can't be split or aborted",
+                        ));
+                    }
+                    if !self.pending_chunks.is_empty() {
+                        return Err(Error::new(
+                            StatusCode::BadTcpMessageTypeInvalid,
+                            "Message consists of chunks of different types",
+                        ));
+                    }
+                }
+
                 if header.is_final == MessageIsFinalType::FinalError {
                     self.pending_chunks.clear();
                     Ok(None)
@@ -397,18 +414,6 @@ impl TcpTransport {
                     let chunk = channel.verify_and_remove_security_server(chunk.data);
                     channel.set_security_policy(security_policy);
                     let chunk = chunk?;
-
-                    // OpenSecureChannel chunks are secured differently from all others, so they
-                    // can't be part of the same message.
-                    let is_open = header.message_type.is_open_secure_channel();
-                    if self.pending_chunks.first().is_some_and(|first| {
-                        first.is_open_secure_channel(&channel.decoding_options()) != is_open
-                    }) {
-                        return Err(Error::new(
-                            StatusCode::BadTcpMessageTypeInvalid,
-                            "Message consists of chunks of different types",
-                        ));
-                    }
 
                     if self.send_buffer.max_chunk_count > 0
                         && self.pending_chunks.len() == self.send_buffer.max_chunk_count
@@ -431,9 +436,11 @@ impl TcpTransport {
 
                     Chunker::validate_chunks(channel, &self.pending_chunks)?;
 
-                    let request = Chunker::decode(&self.pending_chunks, channel, None)
-                        .map_err(|e| e.with_request_id(chunk_info.sequence_header.request_id))?;
-                    if is_open != matches!(request, RequestMessage::OpenSecureChannel(_)) {
+                    let request: RequestMessage =
+                        Chunker::decode(&self.pending_chunks, channel, None).map_err(|e| {
+                            e.with_request_id(chunk_info.sequence_header.request_id)
+                        })?;
+                    if header.message_type != request.message_type() {
                         return Err(Error::new(
                             StatusCode::BadTcpMessageTypeInvalid,
                             "Message type does not match the request",

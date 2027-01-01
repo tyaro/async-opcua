@@ -16,7 +16,9 @@
  - Renewing a secure channel is refused with `BadSecurityChecksFailed` unless the security policy, security mode and client certificate are the ones it was opened with.
  - A secure channel can only be opened once per connection. Another request to issue one is refused with `BadSecurityChecksFailed`; renew the channel or use a new connection instead.
  - The connection is closed whenever opening or renewing a secure channel fails. This now includes an unsupported protocol version, an invalid security mode and a reused nonce. The security of the channel stays as it was until then, and messages received while closing are ignored.
- - `OpenSecureChannel` messages containing any other request are refused.
+ - Messages to open or close a secure channel must consist of a single, final chunk. The connection is closed on intermediate and abort chunks of these types.
+ - `OpenSecureChannel` and `CloseSecureChannel` messages containing any other request are refused, as are these requests in any other type of message.
+ - Opening a secure channel is refused with `BadSecurityModeRejected` if only one of the security policy and the security mode is `None`.
  - Requests to open a secure channel, or to create or activate a session, which are refused because of what the client sent are logged at debug level instead of error.
 
 ## [0.19.0] - 2026-07-18

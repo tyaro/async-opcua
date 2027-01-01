@@ -756,6 +756,13 @@ impl SessionController {
             }
         };
 
+        // There is either no security at all, or both a security policy and a mode using it.
+        if (security_policy == SecurityPolicy::None) != (security_mode == MessageSecurityMode::None)
+        {
+            debug!("Security mode {security_mode:?} can't be used with security policy {security_policy:?}");
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+
         if security_policy != SecurityPolicy::None
             && request.client_nonce.len() != security_policy.secure_channel_nonce_length()
         {
