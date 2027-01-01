@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use opcua::{
     client::{IdentityToken, Session},
-    crypto::{create_signature_data, random, PrivateKey, SecurityPolicy},
+    crypto::{create_signature_data, random, CertificateStore, PrivateKey, SecurityPolicy, X509},
     server::node_manager::RequestChannelSecurity,
     types::{
         ActivateSessionRequest, AnonymousIdentityToken, ApplicationDescription, AttributeId,
@@ -109,6 +109,28 @@ fn request_header(channel: &AsyncSecureChannel, auth_token: &NodeId) -> RequestH
     }
 }
 
+/// Send a `CreateSession` request with `certificate` on the channel of `connection`.
+async fn create_session(
+    connection: &Session,
+    endpoint_url: &str,
+    certificate: &X509,
+) -> ResponseMessage {
+    let channel = connection.channel();
+    let request = CreateSessionRequest {
+        request_header: request_header(channel, &NodeId::null()),
+        client_description: ApplicationDescription {
+            application_uri: "x".into(),
+            ..Default::default()
+        },
+        endpoint_url: endpoint_url.into(),
+        client_nonce: random::byte_string(32),
+        client_certificate: certificate.as_byte_string(),
+        requested_session_timeout: 60_000.0,
+        ..Default::default()
+    };
+    channel.send(request, TIMEOUT).await.unwrap()
+}
+
 /// Activate a session on the channel of `connection`, returning the next server nonce.
 async fn activate(
     connection: &Session,
@@ -177,20 +199,7 @@ async fn write_exposes_the_channel_a_session_was_moved_to() {
     };
 
     // Create a further session by hand, so that we hold what is needed to activate it.
-    let channel = first.channel();
-    let request = CreateSessionRequest {
-        request_header: request_header(channel, &NodeId::null()),
-        client_description: ApplicationDescription {
-            application_uri: "x".into(),
-            ..Default::default()
-        },
-        endpoint_url: tester.endpoint().into(),
-        client_nonce: random::byte_string(32),
-        client_certificate: certificate.as_byte_string(),
-        requested_session_timeout: 60_000.0,
-        ..Default::default()
-    };
-    let created = match channel.send(request, TIMEOUT).await.unwrap() {
+    let created = match create_session(&first, &tester.endpoint(), &certificate).await {
         ResponseMessage::CreateSession(r) => r,
         r => panic!("unexpected response: {r:?}"),
     };
@@ -242,4 +251,39 @@ async fn write_exposes_the_channel_a_session_was_moved_to() {
         channel.client_certificate().unwrap().to_der().unwrap(),
         certificate.to_der().unwrap()
     );
+}
+
+#[tokio::test]
+async fn create_session_requires_the_certificate_of_the_channel() {
+    let (mut tester, _nm, _) = start().await;
+    let connection = tester
+        .connect_and_wait(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+
+    // Another valid certificate of the same application, which the server trusts as well.
+    let description = ApplicationDescription {
+        application_uri: "x".into(),
+        ..Default::default()
+    };
+    let (other, _) = X509::cert_and_pkey(&description.into()).unwrap();
+    let trusted = format!("./pki-server/{}/trusted", tester.test_id);
+    std::fs::create_dir_all(&trusted).unwrap();
+    std::fs::write(
+        format!("{trusted}/{}", CertificateStore::cert_file_name(&other)),
+        other.to_der().unwrap(),
+    )
+    .unwrap();
+
+    match create_session(&connection, &tester.endpoint(), &other).await {
+        ResponseMessage::ServiceFault(r) => assert_eq!(
+            r.response_header.service_result,
+            StatusCode::BadSecurityChecksFailed
+        ),
+        r => panic!("unexpected response: {r:?}"),
+    }
 }
