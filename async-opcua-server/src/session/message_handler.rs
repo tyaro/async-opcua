@@ -9,7 +9,10 @@ use tracing::{debug, warn};
 use crate::{
     authenticator::UserToken,
     info::ServerInfo,
-    node_manager::{get_namespaces_for_user, NodeManagers, RequestContext, RequestContextInner},
+    node_manager::{
+        get_namespaces_for_user, NodeManagers, RequestChannelSecurity, RequestContext,
+        RequestContextInner,
+    },
     session::services,
     subscriptions::{PendingPublish, SubscriptionCache},
 };
@@ -81,6 +84,7 @@ pub(super) struct Request<T> {
     pub token: UserToken,
     pub subscriptions: Arc<SubscriptionCache>,
     pub session_id: u32,
+    pub channel_security: Option<RequestChannelSecurity>,
 }
 
 /// Convenient macro for creating a response containing a service fault.
@@ -105,6 +109,7 @@ impl<T> Request<T> {
         token: UserToken,
         subscriptions: Arc<SubscriptionCache>,
         session_id: u32,
+        channel_security: Option<RequestChannelSecurity>,
     ) -> Self {
         Self {
             request,
@@ -115,6 +120,7 @@ impl<T> Request<T> {
             token,
             subscriptions,
             session_id,
+            channel_security,
         }
     }
 
@@ -131,6 +137,7 @@ impl<T> Request<T> {
                 subscriptions: self.subscriptions.clone(),
                 session_id: self.session_id,
                 info: self.info.clone(),
+                channel_security: self.channel_security.clone(),
             }),
         }
     }
@@ -150,6 +157,7 @@ macro_rules! async_service_call {
                 $r.token,
                 $slf.subscriptions.clone(),
                 $r.session_id,
+                $r.channel_security,
             ),
         )))
     };
@@ -161,6 +169,7 @@ struct RequestData {
     session: Arc<RwLock<Session>>,
     token: UserToken,
     session_id: u32,
+    channel_security: Option<RequestChannelSecurity>,
 }
 
 impl MessageHandler {
@@ -188,6 +197,7 @@ impl MessageHandler {
         session: Arc<RwLock<Session>>,
         token: UserToken,
         request_id: u32,
+        channel_security: RequestChannelSecurity,
     ) -> HandleMessageResult {
         let data = RequestData {
             request_id,
@@ -195,6 +205,7 @@ impl MessageHandler {
             session,
             token,
             session_id,
+            channel_security: Some(channel_security),
         };
         // Session management requests are not handled here.
         match message {
@@ -378,6 +389,7 @@ impl MessageHandler {
                 subscriptions: self.subscriptions.clone(),
                 info: self.info.clone(),
                 type_tree_getter: self.info.type_tree_getter.clone(),
+                channel_security: None,
             }),
         };
 
@@ -411,6 +423,7 @@ impl MessageHandler {
                 subscriptions: self.subscriptions.clone(),
                 info: self.info.clone(),
                 type_tree_getter: self.info.type_tree_getter.clone(),
+                channel_security: None,
             }),
         };
         get_namespaces_for_user(&ctx, &self.node_managers)
@@ -455,6 +468,7 @@ impl MessageHandler {
             dt.token,
             self.subscriptions.clone(),
             dt.session_id,
+            dt.channel_security,
         )
     }
 

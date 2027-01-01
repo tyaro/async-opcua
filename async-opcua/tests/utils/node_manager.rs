@@ -28,8 +28,11 @@ use opcua::{
 };
 use opcua_core::{trace_read_lock, trace_write_lock};
 use opcua_nodes::{DefaultTypeTree, TypeTree, TypeTreeNode};
-use opcua_server::{address_space::add_namespaces, diagnostics::NamespaceMetadata};
-use opcua_types::DataEncoding;
+use opcua_server::{
+    address_space::add_namespaces, diagnostics::NamespaceMetadata,
+    node_manager::RequestChannelSecurity,
+};
+use opcua_types::{DataEncoding, MessageSecurityMode};
 
 #[allow(unused)]
 pub type TestNodeManager = InMemoryNodeManager<TestNodeManagerImpl>;
@@ -78,11 +81,26 @@ pub struct CallInfo {
     pub history_read_raw_modified: Vec<NodeId>,
     pub history_update: Vec<NodeId>,
     pub write: Vec<(NodeId, AttributeId)>,
+    pub write_security: Vec<WriteSecurity>,
     pub call: Vec<NodeId>,
     pub add_nodes: Vec<String>,
     pub add_references: Vec<(NodeId, NodeId, NodeId)>,
     pub delete_nodes: Vec<NodeId>,
     pub delete_references: Vec<(NodeId, NodeId, NodeId)>,
+}
+
+/// What the context of a write request reported about security.
+pub struct WriteSecurity {
+    pub channel: Option<RequestChannelSecurity>,
+    pub session_mode: MessageSecurityMode,
+    pub session_policy_uri: String,
+}
+
+impl TestNodeManagerImpl {
+    /// Take the security information recorded for each write request so far.
+    pub fn take_write_security(&self) -> Vec<WriteSecurity> {
+        std::mem::take(&mut self.call_info.lock().write_security)
+    }
 }
 
 pub fn test_node_manager() -> impl NodeManagerBuilder {
@@ -316,6 +334,14 @@ impl InMemoryNodeManagerImpl for TestNodeManagerImpl {
     ) -> Result<(), StatusCode> {
         {
             let mut call_info = self.call_info.lock();
+            {
+                let session = context.session.read();
+                call_info.write_security.push(WriteSecurity {
+                    channel: context.channel_security().cloned(),
+                    session_mode: session.message_security_mode(),
+                    session_policy_uri: session.security_policy_uri().to_owned(),
+                });
+            }
             for node in nodes_to_write.iter() {
                 call_info
                     .write
