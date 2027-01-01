@@ -7,8 +7,9 @@ use crate::{
     SubscriptionCache,
 };
 use opcua_core::{sync::RwLock, trace_read_lock};
+use opcua_crypto::{SecurityPolicy, X509};
 use opcua_nodes::TypeTree;
-use opcua_types::{BrowseDescriptionResultMask, NodeId};
+use opcua_types::{BrowseDescriptionResultMask, MessageSecurityMode, NodeId};
 use parking_lot::lock_api::{RawRwLock, RwLockReadGuard};
 use tracing::debug_span;
 use tracing_futures::Instrument;
@@ -82,6 +83,55 @@ impl<R: RawRwLock, T: TypeTree> TypeTreeReadContext for RwLockReadGuard<'_, R, T
     }
 }
 
+/// Security properties of the secure channel that a client request arrived on,
+/// captured when the request was received.
+///
+/// A session can be activated again on another secure channel, so these may
+/// differ from what [`Session`] reports, which is what was in effect when the
+/// session was created.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RequestChannelSecurity {
+    /// Security policy of the channel.
+    pub security_policy: SecurityPolicy,
+    /// Message security mode of the channel. Always `None` if the security policy is `None`.
+    pub security_mode: MessageSecurityMode,
+    client_certificate: Option<Arc<X509>>,
+}
+
+impl RequestChannelSecurity {
+    pub(crate) fn new(
+        security_policy: SecurityPolicy,
+        security_mode: MessageSecurityMode,
+        client_certificate: Option<Arc<X509>>,
+    ) -> Self {
+        // Nothing is signed or verified without a security policy, so neither the
+        // requested mode nor any certificate the client sent can be relied on.
+        if security_policy == SecurityPolicy::None {
+            Self {
+                security_policy,
+                security_mode: MessageSecurityMode::None,
+                client_certificate: None,
+            }
+        } else {
+            Self {
+                security_policy,
+                security_mode,
+                client_certificate,
+            }
+        }
+    }
+
+    /// The certificate the client used when it last opened or renewed the channel,
+    /// or `None` if the security policy is `None`.
+    ///
+    /// The client has proven possession of the private key, but this value does
+    /// not by itself mean that the certificate is trusted.
+    pub fn client_certificate(&self) -> Option<&X509> {
+        self.client_certificate.as_deref()
+    }
+}
+
 #[derive(Clone)]
 /// Context object passed during requests, contains useful context the node
 /// managers can use to execute service calls.
@@ -121,6 +171,8 @@ pub struct RequestContextInner {
     /// Server info object, containing configuration and other shared server
     /// state.
     pub info: Arc<ServerInfo>,
+    /// Secure channel of the client request, if this context comes from one.
+    pub(crate) channel_security: Option<RequestChannelSecurity>,
 }
 
 impl RequestContext {
@@ -137,6 +189,15 @@ impl RequestContext {
     /// Get the session ID for the session responsible for this service call.
     pub fn session_id(&self) -> u32 {
         self.session_id
+    }
+
+    /// Get the security properties of the secure channel this service call arrived on.
+    ///
+    /// Returns `None` if the context was not created for a service request handled
+    /// by node managers, such as when the server cleans up subscriptions or
+    /// monitored items on its own, or while a session is being activated or closed.
+    pub fn channel_security(&self) -> Option<&RequestChannelSecurity> {
+        self.channel_security.as_ref()
     }
 
     /// Get the global `AuthManager` object.
@@ -189,4 +250,28 @@ pub(crate) async fn resolve_external_references(
     }
 
     res.into_iter().map(|r| r.into_inner()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use opcua_crypto::{SecurityPolicy, X509Data, X509};
+    use opcua_types::MessageSecurityMode;
+
+    use super::RequestChannelSecurity;
+
+    #[test]
+    fn channel_without_security_policy_reports_no_mode_or_certificate() {
+        let (cert, _) = X509::cert_and_pkey(&X509Data::sample_cert()).unwrap();
+
+        let security = RequestChannelSecurity::new(
+            SecurityPolicy::None,
+            MessageSecurityMode::SignAndEncrypt,
+            Some(Arc::new(cert)),
+        );
+
+        assert_eq!(security.security_mode, MessageSecurityMode::None);
+        assert!(security.client_certificate().is_none());
+    }
 }

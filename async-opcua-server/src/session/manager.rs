@@ -8,7 +8,7 @@ use std::{
 };
 
 use opcua_core::{comms::secure_channel::SecureChannel, trace_read_lock, trace_write_lock};
-use opcua_crypto::{random, CertificateStore, SecurityPolicy};
+use opcua_crypto::{random, CertificateStore, SecurityPolicy, X509};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{debug, error, info};
@@ -98,7 +98,8 @@ impl SessionManager {
         }
 
         let client_certificate = if security_policy != SecurityPolicy::None {
-            let cert = opcua_crypto::X509::from_byte_string(&request.client_certificate)?;
+            let cert = X509::from_byte_string(&request.client_certificate)?;
+            Self::verify_channel_certificate(channel, &cert)?;
             let store = trace_read_lock!(certificate_store);
             store
                 .validate_or_reject_application_instance_cert(&cert, security_policy, None, None)
@@ -197,6 +198,30 @@ impl SessionManager {
             server_signature,
             max_request_message_size,
         })
+    }
+
+    /// Check that the certificate of a `CreateSession` request is the one the client opened the
+    /// secure channel with. Certificate chains are compared by their leading certificate, which
+    /// is the only one read from either message.
+    ///
+    /// Refusals are logged at debug level only, since the peer has not been authenticated yet
+    /// and must not be able to grow the log.
+    fn verify_channel_certificate(
+        channel: &SecureChannel,
+        certificate: &X509,
+    ) -> Result<(), StatusCode> {
+        let matches = channel.remote_cert().is_some_and(|channel_certificate| {
+            matches!(
+                (channel_certificate.to_der(), certificate.to_der()),
+                (Ok(a), Ok(b)) if a == b
+            )
+        });
+        if matches {
+            Ok(())
+        } else {
+            debug!("Create session was passed a client certificate which is not the one of the secure channel");
+            Err(StatusCode::BadSecurityChecksFailed)
+        }
     }
 
     fn verify_client_signature(

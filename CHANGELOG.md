@@ -6,7 +6,12 @@
 
 #### Added
 
+ - Add `RequestContext::channel_security()`, which returns the security policy, security mode and client certificate of the secure channel a service request arrived on as a `RequestChannelSecurity`. These can differ from the values on the `Session`, which describe the channel it was created on. `RequestContextInner` gained a private field, so it can no longer be constructed outside the server crate.
  - Add `ServerBuilder::with_rejected_certificate_handler()` and `CertificateStore::set_rejected_certificate_handler()`, which receive unknown client certificates instead of writing them to the rejected folder, so the application can limit what it stores. `CertificateStore::has_rejected_certificate_handler()` tells whether one is set. With a handler, the messages about unknown and already rejected certificates are logged at debug level instead of warn, and the server does not log these refusals as errors; reporting them is up to the handler, which is not called for already rejected certificates.
+
+#### Fixed
+
+ - `CreateSession` requests on a secured channel are refused with `BadSecurityChecksFailed` unless their client certificate is the one the secure channel was opened with.
 
 ## [0.19.0] - 2026-07-18
 

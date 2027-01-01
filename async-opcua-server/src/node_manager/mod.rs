@@ -41,8 +41,8 @@ pub use {
     attributes::{ParsedReadValueId, ParsedWriteValue, ReadNode, WriteNode},
     build::NodeManagerBuilder,
     context::{
-        RequestContext, RequestContextInner, TypeTreeForUser, TypeTreeForUserStatic,
-        TypeTreeReadContext,
+        RequestChannelSecurity, RequestContext, RequestContextInner, TypeTreeForUser,
+        TypeTreeForUserStatic, TypeTreeReadContext,
     },
     history::{HistoryNode, HistoryResult, HistoryUpdateDetails, HistoryUpdateNode},
     method::MethodCall,

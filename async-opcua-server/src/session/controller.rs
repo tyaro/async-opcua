@@ -17,7 +17,7 @@ use opcua_core::{
     handle::AtomicHandle,
     sync::RwLock,
 };
-use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy};
+use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy, X509};
 use opcua_types::{
     ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
     OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader, SecurityTokenRequestType,
@@ -29,7 +29,7 @@ use tracing_futures::Instrument;
 use crate::{
     authenticator::UserToken,
     info::{with_host, ServerInfo},
-    node_manager::NodeManagers,
+    node_manager::{NodeManagers, RequestChannelSecurity},
     subscriptions::SubscriptionCache,
     transport::tcp::{Request, TcpTransport, TransportPollResult},
     transport::Connector,
@@ -74,6 +74,9 @@ type PendingMessageResponse = dyn Future<Output = Result<Response, String>> + Se
 /// Master type managing a single connection.
 pub(crate) struct SessionController {
     channel: SecureChannel,
+    /// Shared copy of the certificate held by `channel`, so that requests don't
+    /// each have to clone it. Must be replaced whenever the channel's changes.
+    client_certificate: Option<Arc<X509>>,
     transport: TcpTransport,
     secure_channel_state: SecureChannelState,
     session_manager: Arc<RwLock<SessionManager>>,
@@ -194,6 +197,7 @@ impl SessionController {
 
         Self {
             channel,
+            client_certificate: None,
             transport,
             secure_channel_state: SecureChannelState::new(info.secure_channel_id_handle.clone()),
             session_manager,
@@ -500,6 +504,12 @@ impl SessionController {
 
                 debug!("Received request on session {session_id}");
 
+                let channel_security = RequestChannelSecurity::new(
+                    self.channel.security_policy(),
+                    self.channel.security_mode(),
+                    self.client_certificate.clone(),
+                );
+
                 let deadline = {
                     let timeout = message.request_header().timeout_hint;
                     let max_timeout = self.info.config.max_timeout_ms;
@@ -518,10 +528,14 @@ impl SessionController {
                 };
                 let request_handle = message.request_handle();
 
-                match self
-                    .message_handler
-                    .handle_message(message, session_id, session, user_token, id)
-                {
+                match self.message_handler.handle_message(
+                    message,
+                    session_id,
+                    session,
+                    user_token,
+                    id,
+                    channel_security,
+                ) {
                     super::message_handler::HandleMessageResult::AsyncMessage(handle) => {
                         // Abort the service call if the connection closes before it finishes,
                         // instead of letting it run detached once nobody can receive the response.
@@ -724,6 +738,7 @@ impl SessionController {
         self.channel.set_secure_channel_id(secure_channel_id);
         self.channel
             .set_remote_cert_from_byte_string(&security_header.sender_certificate)?;
+        self.client_certificate = self.channel.remote_cert().map(Arc::new);
 
         let revised_lifetime = self
             .info
